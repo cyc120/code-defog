@@ -79,6 +79,8 @@ def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# DSH recomputes hashes from JSON using JavaScript Number values.
+_MAX_SAFE_JSON_INTEGER = (1 << 53) - 1
 _TOOL_TEXT_LIMITS = {
     "agent_id": 80, "approval_id": 64, "tool_name": 80,
     "command_template": 500, "actual_argv": 2000, "working_directory": 1000,
@@ -1395,6 +1397,14 @@ class StateStore:
         Uses a monotonic *chain_sequence* per Case for stable hash chain
         ordering even under concurrent same-second writes.
         """
+        raw_exit_code = payload.get("exit_code")
+        try:
+            exit_code = -1 if raw_exit_code is None else int(raw_exit_code)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError("exit_code must be an integer") from exc
+        if abs(exit_code) > _MAX_SAFE_JSON_INTEGER:
+            raise ValueError("exit_code exceeds the JavaScript safe integer range")
+
         with self.lock, self.connection:
             # Serialize sequence allocation across separate store connections.
             if not self.connection.in_transaction:
@@ -1414,7 +1424,6 @@ class StateStore:
                 raise ValueError("Cannot append tool run: case anchor does not match chain tail")
 
             now = utc_now()
-            exit_code = payload.get("exit_code")
             record: dict[str, Any] = {
                 key: clean_text(payload.get(key), limit) for key, limit in _TOOL_TEXT_LIMITS.items()
             }
@@ -1422,7 +1431,7 @@ class StateStore:
                 "run_id": f"tool-{uuid.uuid4().hex[:12]}",
                 "case_id": case_id,
                 "chain_sequence": tail["chain_sequence"] + 1 if tail else 1,
-                "exit_code": -1 if exit_code is None else int(exit_code),
+                "exit_code": exit_code,
                 "started_at": clean_text(payload.get("started_at"), 80) or now,
                 "finished_at": now,
                 "approval_id": record["approval_id"] or None,
@@ -1586,25 +1595,33 @@ class StateStore:
             return content
 
     def get_case_evidence(self, case_id: str) -> dict[str, Any] | None:
+        """Return all evidence as of the same SQLite snapshot as the case anchor."""
         with self.lock:
-            case = self._case_dict(case_id)
-            if case is None:
-                return None
-            return {
-                "case": case,
-                "sources": [dict(r) for r in self.connection.execute(
-                    "SELECT * FROM case_sources WHERE case_id = ? ORDER BY received_at", (case_id,)).fetchall()],
-                "agent_runs": [dict(r) for r in self.connection.execute(
-                    "SELECT * FROM agent_runs WHERE case_id = ? ORDER BY started_at", (case_id,)).fetchall()],
-                "tool_runs": [dict(r) for r in self.connection.execute(
-                    "SELECT * FROM tool_runs WHERE case_id = ? ORDER BY chain_sequence", (case_id,)).fetchall()],
-                "approvals": [dict(r) for r in self.connection.execute(
-                    "SELECT * FROM approvals WHERE case_id = ? ORDER BY resolved_at", (case_id,)).fetchall()],
-                "artifacts": [dict(r) for r in self.connection.execute(
-                    "SELECT * FROM artifacts WHERE case_id = ? ORDER BY created_at", (case_id,)).fetchall()],
-                "knowledge_records": self.list_knowledge_records(case_id=case_id),
-                "retrospective": self.get_retrospective(case_id),
-            }
+            # A writer on another connection can append between SELECTs.
+            # A savepoint also works inside a caller-owned transaction, where
+            # a connection context manager would commit or roll back the caller.
+            self.connection.execute("SAVEPOINT case_evidence")
+            try:
+                case = self._case_dict(case_id)
+                if case is None:
+                    return None
+                return {
+                    "case": case,
+                    "sources": [dict(r) for r in self.connection.execute(
+                        "SELECT * FROM case_sources WHERE case_id = ? ORDER BY received_at", (case_id,)).fetchall()],
+                    "agent_runs": [dict(r) for r in self.connection.execute(
+                        "SELECT * FROM agent_runs WHERE case_id = ? ORDER BY started_at", (case_id,)).fetchall()],
+                    "tool_runs": [dict(r) for r in self.connection.execute(
+                        "SELECT * FROM tool_runs WHERE case_id = ? ORDER BY chain_sequence", (case_id,)).fetchall()],
+                    "approvals": [dict(r) for r in self.connection.execute(
+                        "SELECT * FROM approvals WHERE case_id = ? ORDER BY resolved_at", (case_id,)).fetchall()],
+                    "artifacts": [dict(r) for r in self.connection.execute(
+                        "SELECT * FROM artifacts WHERE case_id = ? ORDER BY created_at", (case_id,)).fetchall()],
+                    "knowledge_records": self.list_knowledge_records(case_id=case_id),
+                    "retrospective": self.get_retrospective(case_id),
+                }
+            finally:
+                self.connection.execute("RELEASE SAVEPOINT case_evidence")
 
     # ── Monitored projects (user-selected, watched by ProjectMonitor) ─────
 

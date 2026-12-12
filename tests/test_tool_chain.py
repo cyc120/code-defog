@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from _helpers import seed_case
 from daemon.store import StateStore
@@ -53,6 +54,59 @@ class ToolChainTests(unittest.TestCase):
         # Verification must compare raw stored values, not re-clean the row.
         self.store.connection.execute("UPDATE tool_runs SET tool_name = 'verify   build'")
         self.assertFalse(self.store.verify_tool_chain("case-a")["ok"])
+
+    def test_evidence_reads_anchor_and_runs_from_one_snapshot(self):
+        writer = StateStore(self.store.path)
+        self.addCleanup(writer.close)
+        self.store.record_tool_run({"case_id": "case-a"})
+        read_case = self.store._case_dict
+
+        def append_after_read(case_id):
+            case = read_case(case_id)
+            writer.record_tool_run({"case_id": case_id})
+            return case
+
+        with patch.object(self.store, "_case_dict", side_effect=append_after_read):
+            first = self.store.get_case_evidence("case-a")
+        latest = self.store.get_case_evidence("case-a")
+        for evidence, count in [(first, 1), (latest, 2)]:
+            self.assertEqual(len(evidence["tool_runs"]), count)
+            self.assertEqual(
+                evidence["case"]["chain_anchor"], evidence["tool_runs"][-1]["chain_hash"]
+            )
+
+    def test_evidence_read_preserves_caller_transaction(self):
+        conn = self.store.connection
+        conn.execute("UPDATE cases SET status = 'PENDING' WHERE case_id = 'case-a'")
+        self.assertEqual(self.store.get_case_evidence("case-a")["case"]["status"], "PENDING")
+        self.assertIsNone(self.store.get_case_evidence("missing"))
+        with patch.object(self.store, "get_retrospective", side_effect=ValueError("bad artifact")):
+            with self.assertRaisesRegex(ValueError, "bad artifact"):
+                self.store.get_case_evidence("case-a")
+        self.assertTrue(conn.in_transaction)
+        self.assertEqual(self.store.get_case("case-a")["status"], "PENDING")
+        conn.rollback()
+        self.assertEqual(self.store.get_case("case-a")["status"], "RECEIVED")
+
+    def test_evidence_read_releases_snapshot_on_error_and_missing_case(self):
+        self.assertIsNone(self.store.get_case_evidence("missing"))
+        self.assertFalse(self.store.connection.in_transaction)
+        with patch.object(self.store, "get_retrospective", side_effect=ValueError("bad artifact")):
+            with self.assertRaisesRegex(ValueError, "bad artifact"):
+                self.store.get_case_evidence("case-a")
+        self.assertFalse(self.store.connection.in_transaction)
+
+    def test_exit_code_must_round_trip_through_javascript(self):
+        limit = (1 << 53) - 1
+        valid = [limit, -limit, 4294967295]
+        for code in valid:
+            self.store.record_tool_run({"case_id": "case-a", "exit_code": str(code)})
+        for code in [limit + 1, -(limit + 1), str(limit + 2), -(1 << 65)]:
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "exit_code"):
+                self.store.record_tool_run({"case_id": "case-a", "exit_code": code})
+        evidence = self.store.get_case_evidence("case-a")
+        self.assertEqual([row["exit_code"] for row in evidence["tool_runs"]], valid)
+        self.assertTrue(self.store.verify_tool_chain("case-a")["ok"])
 
     def test_two_connections_append_to_one_chain(self):
         other = StateStore(self.store.path)

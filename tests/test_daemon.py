@@ -179,7 +179,7 @@ class StateStoreTests(unittest.TestCase):
     def test_review_feedback_schema_migration_preserves_legacy_marks(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "state.sqlite3"
-            workspace = str(Path(directory) / "repo")
+            workspace = str(Path(directory) / "repo" / ".." / "repo")
             label = "静态"
             detail = "扫描项目"
             legacy_key = hashlib.sha256(f"{label}\0{detail}".encode("utf-8")).hexdigest()

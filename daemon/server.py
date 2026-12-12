@@ -1012,7 +1012,8 @@ class CodeDefogHandler(BaseHTTPRequestHandler):
             payload = self.read_json_body()
             if payload is None:
                 return
-            if self.server.store.get_monitored_project(workspace) is None:
+            project = self.server.store.get_monitored_project(workspace)
+            if project is None:
                 self.send_json({"error": "project is not monitored"}, HTTPStatus.NOT_FOUND)
                 return
             requested_paths = payload.get("paths")
@@ -1025,7 +1026,7 @@ class CodeDefogHandler(BaseHTTPRequestHandler):
                 return
             try:
                 run_id = self.server.start_code_review(
-                    workspace, requested_paths, trigger="manual",
+                    project["workspace"], requested_paths, trigger="manual",
                 )
             except (ValueError, RuntimeError) as error:
                 self.send_json({"error": str(error)}, HTTPStatus.CONFLICT)

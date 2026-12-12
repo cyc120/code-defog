@@ -79,6 +79,26 @@ def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+_TOOL_TEXT_LIMITS = {
+    "agent_id": 80, "approval_id": 64, "tool_name": 80,
+    "command_template": 500, "actual_argv": 2000, "working_directory": 1000,
+    "policy_version": 80, "input_sha256": 64, "output_sha256": 64, "result_ref": 200,
+}
+
+
+def _tool_chain_hash(previous: str, record: dict[str, Any] | sqlite3.Row) -> str:
+    """Hash persisted values using the original canonical JSON format."""
+    fields = {
+        key: record[key] for key in
+        ("run_id", "case_id", "chain_sequence", "exit_code", "started_at", "finished_at")
+    }
+    # Nullable text fields historically hash as empty strings. Never trim or
+    # truncate here: even a whitespace-only edit to a stored row must be visible.
+    fields.update({key: record[key] or "" for key in _TOOL_TEXT_LIMITS})
+    canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False)
+    return sha256(f"{previous}|{canonical}")
+
+
 # ── DevLoop fingerprint helpers ────────────────────────────────────────────
 
 
@@ -571,6 +591,25 @@ class StateStore:
                     self.connection.execute(
                         "ALTER TABLE review_finding_feedback ADD COLUMN identity TEXT NOT NULL DEFAULT ''"
                     )
+                    # Older feedback can use an alias such as /var instead of
+                    # /private/var. Match the canonical key used by project
+                    # registration without overwriting an existing mark.
+                    aliases = self.connection.execute(
+                        "SELECT DISTINCT workspace FROM review_finding_feedback"
+                    ).fetchall()
+                    for alias in aliases:
+                        original = alias["workspace"]
+                        if not Path(original).is_absolute():
+                            continue
+                        try:
+                            resolved = str(Path(original).resolve())
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+                        if resolved != original:
+                            self.connection.execute(
+                                "UPDATE OR IGNORE review_finding_feedback "
+                                "SET workspace = ? WHERE workspace = ?", (resolved, original),
+                            )
                 for name in needs_auto_review_columns:
                     self.connection.execute(
                         f"ALTER TABLE monitored_projects ADD COLUMN {name} {auto_review_columns[name]}"
@@ -1356,77 +1395,58 @@ class StateStore:
         Uses a monotonic *chain_sequence* per Case for stable hash chain
         ordering even under concurrent same-second writes.
         """
-        with self.lock:
-            run_id = f"tool-{uuid.uuid4().hex[:12]}"
-            now = utc_now()
-            case_id = payload["case_id"]
-
-            # Allocate the next chain_sequence within this Case
-            last_seq = self.connection.execute(
-                "SELECT MAX(chain_sequence) FROM tool_runs WHERE case_id = ?",
+        with self.lock, self.connection:
+            # Serialize sequence allocation across separate store connections.
+            if not self.connection.in_transaction:
+                self.connection.execute("BEGIN IMMEDIATE")
+            case_id = str(payload["case_id"])
+            tail = self.connection.execute(
+                "SELECT chain_sequence, chain_hash FROM tool_runs "
+                "WHERE case_id = ? ORDER BY chain_sequence DESC LIMIT 1",
                 (case_id,),
-            ).fetchone()[0]
-            chain_sequence = (last_seq or 0) + 1
-
-            # chain_hash = SHA256(previous_chain_hash || canonical_this_record)
-            prev = self.connection.execute(
-                "SELECT chain_hash FROM tool_runs WHERE case_id = ? AND chain_sequence = ?",
-                (case_id, chain_sequence - 1),
             ).fetchone()
-            prev_hash = prev["chain_hash"] if prev else case_id
+            case = self.connection.execute(
+                "SELECT chain_anchor FROM cases WHERE case_id = ?", (case_id,)
+            ).fetchone()
+            if case and case["chain_anchor"] and (
+                not tail or tail["chain_hash"] != case["chain_anchor"]
+            ):
+                raise ValueError("Cannot append tool run: case anchor does not match chain tail")
 
-            started_at = clean_text(payload.get("started_at"), 80) or now
-            # Every stored column must be committed to by the chain hash,
-            # and exit_code must be normalized BEFORE both the hash and the
-            # row so the hash provably matches the persisted record.
-            exit_code = payload.get("exit_code", -1)
-            if exit_code is None:
-                exit_code = -1
-            canonical = json.dumps({
-                "run_id": run_id, "case_id": case_id, "chain_sequence": chain_sequence,
-                "agent_id": payload.get("agent_id", ""),
-                "approval_id": clean_text(payload.get("approval_id"), 64) or "",
-                "tool_name": payload.get("tool_name", ""),
-                "command_template": payload.get("command_template", ""),
-                "actual_argv": payload.get("actual_argv", ""),
-                "working_directory": payload.get("working_directory", ""),
-                "policy_version": payload.get("policy_version", ""),
-                "input_sha256": payload.get("input_sha256", ""),
-                "output_sha256": payload.get("output_sha256", ""),
-                "exit_code": exit_code,
-                "started_at": started_at,
+            now = utc_now()
+            exit_code = payload.get("exit_code")
+            record: dict[str, Any] = {
+                key: clean_text(payload.get(key), limit) for key, limit in _TOOL_TEXT_LIMITS.items()
+            }
+            record.update({
+                "run_id": f"tool-{uuid.uuid4().hex[:12]}",
+                "case_id": case_id,
+                "chain_sequence": tail["chain_sequence"] + 1 if tail else 1,
+                "exit_code": -1 if exit_code is None else int(exit_code),
+                "started_at": clean_text(payload.get("started_at"), 80) or now,
                 "finished_at": now,
-                "result_ref": clean_text(payload.get("result_ref"), 200) or "",
-            }, sort_keys=True, ensure_ascii=False)
-            chain_hash = sha256(f"{prev_hash}|{canonical}")
-
+                "approval_id": record["approval_id"] or None,
+                "result_ref": record["result_ref"] or None,
+            })
+            record["chain_hash"] = _tool_chain_hash(tail["chain_hash"] if tail else case_id, record)
             self.connection.execute(
                 """INSERT INTO tool_runs (
                     run_id, case_id, chain_sequence, agent_id, approval_id, tool_name,
                     command_template, actual_argv, working_directory,
                     policy_version, input_sha256, output_sha256,
                     exit_code, chain_hash, started_at, finished_at, result_ref
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (run_id, case_id, chain_sequence,
-                 clean_text(payload.get("agent_id"), 80),
-                 clean_text(payload.get("approval_id"), 64) or None,
-                 clean_text(payload.get("tool_name"), 80),
-                 clean_text(payload.get("command_template"), 500),
-                 clean_text(payload.get("actual_argv"), 2000),
-                 clean_text(payload.get("working_directory"), 1000),
-                 clean_text(payload.get("policy_version"), 80),
-                 clean_text(payload.get("input_sha256"), 64),
-                 clean_text(payload.get("output_sha256"), 64),
-                 exit_code,
-                 chain_hash, started_at, now,
-                 clean_text(payload.get("result_ref"), 200) or None),
+                ) VALUES (
+                    :run_id, :case_id, :chain_sequence, :agent_id, :approval_id, :tool_name,
+                    :command_template, :actual_argv, :working_directory,
+                    :policy_version, :input_sha256, :output_sha256,
+                    :exit_code, :chain_hash, :started_at, :finished_at, :result_ref
+                )""",
+                record,
             )
-            # Commit the terminal hash outside tool_runs (tamper-evident anchor).
             self.connection.execute(
-                "UPDATE cases SET chain_anchor = ? WHERE case_id = ?", (chain_hash, case_id),
+                "UPDATE cases SET chain_anchor = ? WHERE case_id = ?", (record["chain_hash"], case_id),
             )
-            self.connection.commit()
-            return run_id
+            return record["run_id"]
 
     def verify_tool_chain(self, case_id: str) -> dict[str, Any]:
         """Recompute the tool-run hash chain for a Case from stored rows.
@@ -1434,43 +1454,30 @@ class StateStore:
         Returns ``{ok, checked, first_bad_sequence, detail}``.  A mismatch
         means the audit trail was rewritten after insertion."""
         with self.lock:
+            # Read the anchor and records in a single SQLite snapshot so a
+            # concurrent append cannot look like a missing tail.
             rows = self.connection.execute(
-                "SELECT * FROM tool_runs WHERE case_id = ? ORDER BY chain_sequence", (case_id,)
+                """SELECT t.*, c.chain_anchor
+                   FROM cases c LEFT JOIN tool_runs t ON t.case_id = c.case_id
+                   WHERE c.case_id = ? ORDER BY t.chain_sequence""",
+                (case_id,),
             ).fetchall()
+            anchor = rows[0]["chain_anchor"] if rows else None
+            if not rows or rows[0]["run_id"] is None:
+                if anchor:
+                    return {"ok": False, "checked": 0, "first_bad_sequence": 1,
+                            "detail": "case anchor exists but all tool runs are missing"}
+                return {"ok": True, "checked": 0, "detail": "no tool runs"}
             prev_hash = case_id  # anchor used at insert time
             for row in rows:
-                canonical = json.dumps({
-                    "run_id": row["run_id"], "case_id": row["case_id"],
-                    "chain_sequence": row["chain_sequence"],
-                    "agent_id": row["agent_id"] or "",
-                    "approval_id": row["approval_id"] or "",
-                    "tool_name": row["tool_name"] or "",
-                    "command_template": row["command_template"] or "",
-                    "actual_argv": row["actual_argv"] or "",
-                    "working_directory": row["working_directory"] or "",
-                    "policy_version": row["policy_version"] or "",
-                    "input_sha256": row["input_sha256"] or "",
-                    "output_sha256": row["output_sha256"] or "",
-                    "exit_code": row["exit_code"],
-                    "started_at": row["started_at"],
-                    "finished_at": row["finished_at"],
-                    "result_ref": row["result_ref"] or "",
-                }, sort_keys=True, ensure_ascii=False)
-                expected = sha256(f"{prev_hash}|{canonical}")
+                expected = _tool_chain_hash(prev_hash, row)
                 if expected != row["chain_hash"]:
                     return {"ok": False, "checked": rows[-1]["chain_sequence"],
                             "first_bad_sequence": row["chain_sequence"],
                             "detail": f"chain hash mismatch at sequence {row['chain_sequence']}"}
                 prev_hash = row["chain_hash"]
-            if not rows:
-                return {"ok": True, "checked": 0, "detail": "no tool runs"}
-            # Tamper-evident anchor on the Case row itself: the terminal hash
-            # is committed outside tool_runs, so rewriting the last record
-            # (or all records) is detectable.
-            case = self.connection.execute(
-                "SELECT chain_anchor FROM cases WHERE case_id = ?", (case_id,)
-            ).fetchone()
-            anchor_ok = case is None or not case["chain_anchor"] or case["chain_anchor"] == prev_hash
+            # Older cases may predate chain anchors.
+            anchor_ok = not anchor or anchor == prev_hash
             return {"ok": anchor_ok, "checked": rows[-1]["chain_sequence"],
                     "anchor": prev_hash, "detail": "chain verified" if anchor_ok
                     else "terminal chain hash does not match the case anchor"}
